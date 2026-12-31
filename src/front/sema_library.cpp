@@ -234,10 +234,11 @@ Expr* Parser::steal_temp(Expr* l, Expr* r) {
     if (std::find(temps_.rbegin(), temps_.rend(), t) == temps_.rend()) return nullptr;
     const Expr* pin = l->kind == ExprKind::Deref ? l->a : nullptr;
     bool bound = pin && pin->kind == ExprKind::Var && pin->var->is_temp;
-    t->no_dtor = has_exc_ && (bound || !no_throw(l)) ? Var::stolen : 1;
+    Expr* rpre = r->kind == ExprKind::Comma ? r->a : nullptr;
+    t->no_dtor = has_exc_ && (bound || !no_throw(l) || !no_throw(rpre)) ? Var::stolen : 1;
     Expr* pre;
     l = once_lvalue(l, &pre);
-    Expr* seq = comma(pre, r->kind == ExprKind::Comma ? r->a : nullptr);
+    Expr* seq = comma(rpre, pre);
     seq = comma(seq, destroy_any(l));
     seq = comma(seq, bin(ExprKind::Assign, l->ty, l, var_ref(t, r->loc)));
     for (u32 off = 0; off < t->ty->size; off += 8)
@@ -280,9 +281,11 @@ Expr* Parser::object_rhs_first(Expr* l, Expr*& r) {
         && !base->a->var->addr_taken)
         base = base->a;
     if (!cxx() || !fn_ || in_runtime() || unevaluated() || base->kind == ExprKind::Var) return nullptr;
-    if (r->kind == ExprKind::InitList && l->ty->is_vector() && has_effects(r)) {
+    if (r->kind == ExprKind::InitList
+        && ((l->ty->is_vector() && has_effects(r))
+            || (l->ty->is_string() && (has_effects(r) || has_effects(l))))) {
         Var* t = owned_temp(Types::unqual(l->ty), r->loc);
-        Expr* first = assign(var_ref(t, r->loc), r);
+        Expr* first = l->ty->is_string() ? string_assign(var_ref(t, r->loc), r) : assign(var_ref(t, r->loc), r);
         r = var_ref(t, r->loc);
         return first;
     }
