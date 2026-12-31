@@ -287,14 +287,19 @@ Expr* Parser::assignment() {
     next();
     if (cxx() && op == ExprKind::Add && is(Tok::LBrace)
         && l->ty->is_string()) {
+        usize t1 = temps_.size(), e1 = exc_calls_.size();
         Expr* list = initializer();
-        if (any_of(list->args(), [](Expr* a) { return !a->ty->is_arith() && !a->ty->is_enum; }))
-            return string_append(l, string_from_list(list, loc, false), loc);
-        Expr* pre;
-        l = once_lvalue(l, &pre);
-        Expr* seq = pre;
-        for (Expr* a : list->args()) seq = comma(seq, string_append(l, a, loc));
-        return comma(seq, l);
+        if (rhs_before) rhs_first(t1, e1);
+        usize t2 = temps_.size(), e2 = exc_calls_.size();
+        Expr* e = list->args().empty() ? l : nullptr;
+        if (!e) {
+            Expr* rpre = nullptr;
+            Expr* rs = bind_owning(string_from_list(list, loc, false), &rpre);
+            e = comma(rpre, string_append(l, rs, loc));
+            if (e->kind == ExprKind::Comma) e->lv_comma = true;
+        }
+        rhs_late(t1 - lt, t2, e2);
+        return e;
     }
     if (cxx() && is(Tok::LBrace) && is_class_like(l->ty)) {
         Expr* list = initializer();
