@@ -284,9 +284,6 @@ struct __ftl_pool_core {
     for (unsigned int i = pl.n; i-- > 0 && !c;)
       if (pl.v[i].used < pl.v[i].blocks) c = &pl.v[i];
     if (!c) {
-      unsigned long blocks = pl.next, words = (blocks + 63) / 64, bytes = blocks * pbs + words * 8;
-      char* p = static_cast<char*>(up->allocate(bytes, __align(pbs)));
-      __builtin_memset(p + blocks * pbs, 0, words * 8);
       if (pl.n == pl.cap) {
         unsigned int cap = pl.cap ? pl.cap + pl.cap / 2 : 8;
         __chunk* v = static_cast<__chunk*>(up->allocate(cap * sizeof(__chunk), 8));
@@ -295,6 +292,9 @@ struct __ftl_pool_core {
         pl.v = v;
         pl.cap = cap;
       }
+      unsigned long blocks = pl.next, words = (blocks + 63) / 64, bytes = blocks * pbs + words * 8;
+      char* p = static_cast<char*>(up->allocate(bytes, __align(pbs)));
+      __builtin_memset(p + blocks * pbs, 0, words * 8);
       unsigned int at = pl.n;
       for (; at > 0 && pl.v[at - 1].p > p; --at) pl.v[at] = pl.v[at - 1];
       pl.v[at] = __chunk{p, static_cast<unsigned int>(bytes), static_cast<unsigned int>(blocks), 0, 0};
@@ -422,19 +422,23 @@ class synchronized_pool_resource : public memory_resource {
   void* __rec = nullptr;
   void* __rec_mine = nullptr;
   char __lock = 0;
+  static void __init_pool(__ftl_pool_core& c, void*& rec) {
+    rec = c.up->allocate(32, 8);
+    try {
+      c.make_pools();
+    } catch (...) {
+      c.up->deallocate(rec, 32, 8);
+      rec = nullptr;
+      throw;
+    }
+  }
 protected:
   void* do_allocate(unsigned long bytes, unsigned long align) override {
     unsigned long bs = __ftl_pool_core::block(bytes, align);
     __ftl_spin_guard l(&__lock);
-    if (!__rec) {
-      __rec = __shared.up->allocate(32, 8);
-      __shared.make_pools();
-    }
+    if (!__rec) __init_pool(__shared, __rec);
     if (!__mine.pooled(bs)) return __shared.large(bytes, align);
-    if (!__rec_mine) {
-      __rec_mine = __shared.up->allocate(32, 8);
-      __mine.make_pools();
-    }
+    if (!__rec_mine) __init_pool(__mine, __rec_mine);
     return __mine.small(bs);
   }
   void do_deallocate(void* p, unsigned long bytes, unsigned long align) override {
@@ -448,8 +452,7 @@ public:
   synchronized_pool_resource(const pool_options& o, memory_resource* up) {
     __shared.init(up, o);
     __mine.init(up, o);
-    __rec = up->allocate(32, 8);
-    __shared.make_pools();
+    __init_pool(__shared, __rec);
   }
   synchronized_pool_resource() : synchronized_pool_resource(pool_options(), get_default_resource()) {}
   explicit synchronized_pool_resource(memory_resource* up) : synchronized_pool_resource(pool_options(), up) {}
