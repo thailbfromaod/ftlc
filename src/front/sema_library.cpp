@@ -1226,7 +1226,52 @@ Expr* Parser::vec_append(Expr* v, const Function<Expr*(Expr*)>& make_elem, SrcLo
             )
         )
     );
-    seq = comma(seq, cast(make(vec_slot(slot, loc)), void_type));
+    usize live_mark = live_.size();
+    Expr* free_np = nullptr;
+    if (exc_active_ && fn_ && !no_exc_check_) {
+        {
+            Override no_check(no_exc_check_, true);
+            free_np = when(
+                bin(ExprKind::Ne, cmp_type(), cast(var_ref(np, loc), long_type), int_lit(0, long_type)),
+                rt_call("free", {cast(var_ref(np, loc), ptr(void_type))}, loc),
+                loc
+            );
+        }
+        push_release({.t = et, .p = np, .del = nullptr, .args = {}, .op = "free", .loc = loc, .global = true, .rel = free_np});
+    }
+    Expr* built = make(vec_slot(slot, loc));
+    if (free_np) {
+        auto has_expr = [](const Expr* root, const Expr* needle) {
+            Vec<const Expr*> st{root};
+            while (!st.empty()) {
+                const Expr* e = st.back();
+                st.pop_back();
+                if (!e) continue;
+                if (e == needle) return true;
+                st.push_back(e->a);
+                st.push_back(e->b);
+                if (const Expr* c = e->third()) st.push_back(c);
+                for (const Expr* x : e->cargs()) st.push_back(x);
+            }
+            return false;
+        };
+        Vec<Expr*> stack{built};
+        while (!stack.empty()) {
+            Expr* e = stack.back();
+            stack.pop_back();
+            if (!e) continue;
+            if (e->kind == ExprKind::Call && e->b) {
+                if (!has_expr(e->b, free_np)) e->b = arm_cleanup(e->b, live_mark);
+            } else if (e->b) {
+                stack.push_back(e->b);
+            }
+            stack.push_back(e->a);
+            if (Expr* c = e->third()) stack.push_back(c);
+            for (Expr* x : e->cargs()) stack.push_back(x);
+        }
+        live_.resize(live_mark);
+    }
+    seq = comma(seq, cast(built, void_type));
     Expr* reloc = mk(ExprKind::Cond, void_type, loc);
     reloc->a = bin(ExprKind::Ne, cmp_type(), cast(var_ref(np, loc), long_type), int_lit(0, long_type));
     if (has_exc_ && (!move_if_noexcept(et) || !nothrow_special(et, 2)) && hook(HookId::lib_vec_reloc_copy))
