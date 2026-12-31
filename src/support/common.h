@@ -262,6 +262,8 @@ inline bool int_conversion_off = false;
 inline bool implicit_decl_off = false;
 inline bool profiling = false;
 inline int stack_protector = 0;
+constexpr u8 BranchProtBti = 1, BranchProtPac = 2, BranchProtPacLeaf = 4;
+inline u8 branch_protection = 0;
 inline bool glibc_bridge = false;
 inline bool rounding_math = false;
 inline bool popcnt_insn = false;

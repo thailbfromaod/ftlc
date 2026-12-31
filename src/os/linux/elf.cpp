@@ -128,6 +128,7 @@ struct SymbolData {
         n_str = shname(".strtab"), n_ro = shname(".rodata");
     u32 n_relro = sd.relro_size ? shname(".data.rel.ro") : 0, n_dynamic = sd.dynamic_size ? shname(".dynamic") : 0;
     u32 n_dynstr = sd.dynamic_size ? shname(".dynstr") : 0;
+    u32 n_note = img.a64_features ? shname(".note.gnu.property") : 0;
     Vec<u32> n_dwarf;
     for (auto& d : dwarf) n_dwarf.push_back(shname(d.first));
     u32 n_shstr = shname(".shstrtab");
@@ -146,16 +147,18 @@ struct SymbolData {
        0);
     sh(n_sym, 2, 0, 0, sym_off, sym_size, ShStrtab, n_local, 8, 24);
     sh(n_str, 3, 0, 0, str_off, strtab.size(), 0, 0, 1, 0);
-    sh(n_ro, 1, 2, sd.ro_addr, sd.ro_off, sd.ro_size, 0, 0, 8, 0);
+    usize note_sz = img.a64_features ? 32 : 0;
+    sh(n_ro, 1, 2, sd.ro_addr + note_sz, sd.ro_off + note_sz, sd.ro_size - note_sz, 0, 0, 8, 0);
     if (sd.relro_size) sh(n_relro, 1, 3, sd.relro_addr, sd.relro_off, sd.relro_size, 0, 0, 8, 0);
     if (sd.dynamic_size) {
         u32 dynstr = ShRelro + (sd.relro_size != 0);
         sh(n_dynstr, 3, 2, sd.data_addr + data_size - 8, sd.data_off + data_size - 8, 1, 0, 0, 1, 0);
         sh(n_dynamic, 6, 3, sd.data_addr + data_size, sd.data_off + data_size, sd.dynamic_size, dynstr, 0, 8, 16);
     }
+    if (img.a64_features) sh(n_note, 7, 2, sd.ro_addr, sd.ro_off, 32, 0, 0, 8, 0);
     for (usize k = 0; k < dwarf.size(); ++k) sh(n_dwarf[k], 1, 0, 0, dwarf_off[k], dwarf[k].second.size(), 0, 0, 1, 0);
     sh(n_shstr, 3, 0, 0, shstr_off, shstr.size(), 0, 0, 1, 0);
-    u16 shnum = u16(8 + (sd.relro_size != 0) + 2 * (sd.dynamic_size != 0) + dwarf.size());
+    u16 shnum = u16(8 + (sd.relro_size != 0) + 2 * (sd.dynamic_size != 0) + (img.a64_features != 0) + dwarf.size());
     auto patch = [&](usize at, auto v) { std::memcpy(&head[at], &v, sizeof v); };
     patch(40, u64{sh_off}), patch(58, u16{64});
     patch(60, shnum), patch(62, u16(shnum - 1));
@@ -224,14 +227,16 @@ StartFixups start_fixups(const LinkImage& img, const IR::Module& m) {
 }
 
 usize text_start(const LinkImage& img) {
-    usize align = max<usize>(img.code_align, 16), headers = (img.pie ? 8 : 4) + 3 * glibc_bridge;
+    usize align = max<usize>(img.code_align, 16),
+          headers = (img.pie ? 8 : 4) + 3 * glibc_bridge + 2 * (img.a64_features != 0);
     return target_os_windows ? page : (64 + headers * 56 + align - 1) & ~(align - 1);
 }
 
 void write_executable(const char* path, LinkImage& img, IR::Module& m) {
     const u64 image_base = img.pie ? 0 : fixed_image_base;
     const StartFixups need = start_fixups(img, m);
-    [[maybe_unused]] const u16 headers = u16(4 + 3 * glibc_bridge + img.pie + need.relocates() + 2 * need.relro);
+    [[maybe_unused]] const u16 headers =
+        u16(4 + 3 * glibc_bridge + img.pie + need.relocates() + 2 * need.relro + 2 * (img.a64_features != 0));
     usize text_off = text_start(img);
     usize text_end = text_off + img.code_size;
     const u64 segment_align = img.pie ? need.image_align() : page;
@@ -252,7 +257,7 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
     for (i32 g : m.const_pool) ro_glob[g] = Ro;
     Vec<u8> ro, relro, data;
     {
-        usize ro_bytes = 0, bytes = 64 + 64 + 64;
+        usize ro_bytes = img.a64_features ? 32 : 0, bytes = 64 + 64 + 64;
         for (usize i = 0; i < m.strings.size(); ++i)
             if (str_live[i]) ro_bytes += m.strings[i].size() + 1;
         for (usize i = 0; i < m.globals.size(); ++i)
@@ -262,6 +267,11 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
         ro.reserve(ro_bytes);
         data.reserve(bytes);
         prefault(data.data(), bytes);
+    }
+    if (img.a64_features) {
+        const u32 note[8] = {4, 16, 5, 0x00554E47u, 0xC0000000u, 4, img.a64_features, 0};
+        const auto* nb = reinterpret_cast<const u8*>(note);
+        ro.insert(ro.end(), nb, nb + sizeof note);
     }
     Vec<u64> str_addr(m.strings.size(), 0), glob_addr(m.globals.size(), 0);
     UnorderedMap<StringView, u64> pooled;
@@ -561,6 +571,11 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
         segment(pt_dynamic, pf_r | pf_w, data_off + (dynamic_addr - data_addr), dynamic_addr, dynamic_size, dynamic_size, 8);
     if (!relro.empty()) segment(pt_gnu_relro, pf_r, relro_off, relro_addr, relro.size(), relro.size(), 1);
     segment(pt_gnu_stack, pf_r | pf_w, 0, 0, 0, 0, 16);
+    if (img.a64_features) {
+        constexpr u32 pt_note = 4, pt_gnu_property = 0x6474e553;
+        segment(pt_note, pf_r, ro_off, ro_addr, 32, 32, 8);
+        segment(pt_gnu_property, pf_r, ro_off, ro_addr, 32, 32, 8);
+    }
     if (syms)
         append_symbols(out, tail, data_off + data.size(), img, m,
                        {image_base, text_off, data_off, data.size(), max<usize>(bss, data.size()), data_addr, ro_off,

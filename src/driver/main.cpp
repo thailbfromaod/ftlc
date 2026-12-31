@@ -219,6 +219,7 @@ struct LinkFlags {
     bool unsigned_char = !Ftl::arch_info.char_signed;
     bool debug = false;
     bool ssp = false, ssp_strong = false, ssp_all = false;
+    bool bti = false, pac_ret = false, pac_leaf = false;
     bool hardened = false;
     bool glibc_bridge = false;
     bool common = false;
@@ -535,7 +536,10 @@ String target_topic() {
         "\tthe widest vectors the optimizer uses\n"
         "-fx87-long-double\tlong double is the x87 80-bit type\n",
         "-march=<cpu>\tthe code is for ARMv8.0 and uses LSE atomics where the CPU\n"
-        "\thas them; armv8.1-a or newer, or +lse: LSE only\n",
+        "\thas them; armv8.1-a or newer, or +lse: LSE only\n"
+        "-mbranch-protection=<spec>\n"
+        "\tARMv8.3 PAC-RET and ARMv8.5 BTI (none, standard, bti,\n"
+        "\tpac-ret, pac-ret+leaf)\n",
         String("-mexec-model=reactor\tbuild a module without main: the host calls\n"
                "\t_initialize, then the exports\n"
                "-Wl,--max-memory=<bytes>\tthe most memory the module may grow to\n"
@@ -887,6 +891,7 @@ Options parse_args(int argc, char** argv) {
     bool verbose = false;
     bool level_given = false;
     bool ssp_given = false;
+    bool bp_given = false;
     String pie_flag, static_flag;
     String pic_option;
     bool trapv = false;
@@ -964,7 +969,25 @@ Options parse_args(int argc, char** argv) {
         } else if (Ftl::target_os_macos && a == "-isysroot" && i + 1 < argc) ++i;
         else if (Ftl::target_os_macos && a.starts_with("-mmacosx-version-min=")) continue;
         else if (!Ftl::target_is_x64 && a.starts_with("-mbranch-protection=")) {
-            if (a != "-mbranch-protection=none" && !contains(ignored_hardening, a)) ignored_hardening.push_back(a);
+            StringView spec = StringView(a).substr(20);
+            bp_given = true;
+            o.link.bti = o.link.pac_ret = o.link.pac_leaf = false;
+            if (spec == "none") {
+            } else if (!Ftl::target_has_branch_protection) {
+                if (!contains(ignored_hardening, a)) ignored_hardening.push_back(a);
+            } else if (spec == "standard") {
+                o.link.bti = o.link.pac_ret = true;
+            } else {
+                bool seen_pac = false;
+                for (StringView tok : Ftl::split(spec, '+')) {
+                    if (tok == "bti") o.link.bti = true;
+                    else if (tok == "pac-ret") o.link.pac_ret = seen_pac = true;
+                    else if (tok == "leaf" && seen_pac) o.link.pac_leaf = true;
+                    else if (((tok == "b-key" || tok == "pc") && seen_pac) || tok == "gcs") {
+                        if (!contains(ignored_hardening, a)) ignored_hardening.push_back(a);
+                    } else option_error("unknown -mbranch-protection option '%.*s'", int(tok.size()), tok.data());
+                }
+            }
         } else if (a == "-dumpmachine" || a == "-dumpversion" || a == "-dumpfullversion") {
             if (a == "-dumpmachine") std::puts(target_triple().c_str());
             else std::puts(a == "-dumpversion" ? "16" : "16.2.0");
@@ -1292,6 +1315,7 @@ Options parse_args(int argc, char** argv) {
     if (o.link.wrapv) Ftl::sanitize.checks &= ~(Ftl::SanSignedOverflow | Ftl::SanShiftBase);
     else if (trapv) Ftl::sanitize.checks |= Ftl::SanSignedOverflow, Ftl::sanitize.abort |= Ftl::SanSignedOverflow;
     if (o.link.hardened && !ssp_given) o.link.ssp_strong = true;
+    if (o.link.hardened && !bp_given && Ftl::target_has_branch_protection) o.link.bti = o.link.pac_ret = true;
     o.explicit_static = !static_flag.empty();
     if (o.link.pie) o.explicit_pie = pie_flag;
     if (o.link.glibc_bridge && o.link.pie)
@@ -1408,6 +1432,12 @@ Options parse_args(int argc, char** argv) {
     if (Ftl::target_has_stack_protector && (o.link.ssp || o.link.ssp_strong || o.link.ssp_all))
         o.predefs.insert(0, o.link.ssp_all ? "#define __SSP_ALL__ 2\n"
                             : o.link.ssp ? "#define __SSP__ 1\n" : "#define __SSP_STRONG__ 3\n");
+    if (Ftl::target_has_branch_protection) {
+        if (o.link.pac_ret)
+            o.predefs.insert(0, o.link.pac_leaf ? "#define __ARM_FEATURE_PAC_DEFAULT 5\n"
+                                                : "#define __ARM_FEATURE_PAC_DEFAULT 1\n");
+        if (o.link.bti) o.predefs.insert(0, "#define __ARM_FEATURE_BTI_DEFAULT 1\n");
+    }
     if (o.pic)
         o.predefs.insert(0, std::format("#define __pic__ {0}\n#define __PIC__ {0}\n", int(o.pic))
                                 + (o.pie ? std::format("#define __pie__ {0}\n#define __PIE__ {0}\n", int(o.pie)) : ""));
@@ -1950,7 +1980,9 @@ constexpr LinkFlagField link_flag_fields[] = {
     {"wrapv", &LinkFlags::wrapv, false},         {"frm", &LinkFlags::rounding_math, false},
     {"uchar", &LinkFlags::unsigned_char, false}, {"debug", &LinkFlags::debug, false},
     {"ssp", &LinkFlags::ssp, false},             {"sspstrong", &LinkFlags::ssp_strong, false},
-    {"sspall", &LinkFlags::ssp_all, false},      {"hardened", &LinkFlags::hardened, false},
+    {"sspall", &LinkFlags::ssp_all, false},      {"bti", &LinkFlags::bti, false},
+    {"pacret", &LinkFlags::pac_ret, false},      {"pacleaf", &LinkFlags::pac_leaf, false},
+    {"hardened", &LinkFlags::hardened, false},
     {"common", &LinkFlags::common, false},       {"glibcbridge", &LinkFlags::glibc_bridge, false},
     {"fp", &LinkFlags::frame_pointer, false},
 };
@@ -1959,6 +1991,10 @@ void code_flags(const Options& opt) {
     const LinkFlags& l = opt.link;
     Ftl::lex_options.optimize = opt.opt_level > 0, Ftl::lex_options.optimize_size = opt.opt_level == 2, Ftl::lex_options.hardened = l.hardened;
     Ftl::stack_protector = Ftl::target_has_stack_protector ? (l.ssp_all ? 3 : l.ssp_strong ? 2 : l.ssp ? 1 : 0) : 0;
+    Ftl::branch_protection = Ftl::target_has_branch_protection
+        ? u8((l.bti ? Ftl::BranchProtBti : 0) | (l.pac_ret ? Ftl::BranchProtPac : 0)
+             | (l.pac_ret && l.pac_leaf ? Ftl::BranchProtPacLeaf : 0))
+        : 0;
     Ftl::plain_char_signed = !l.unsigned_char, Ftl::signed_wrap = l.wrapv;
     Ftl::rounding_math = l.rounding_math;
     Ftl::glibc_bridge = l.glibc_bridge;
@@ -3531,6 +3567,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     co.debug = opt.link.debug, co.input = opt.input, co.cxx = cxx;
     co.symbols = opt.assembly;
     co.stack_protector = Ftl::stack_protector;
+    co.branch_protection = Ftl::branch_protection;
     co.frame_pointer = opt.link.frame_pointer;
     co.pie = opt.link.pie && !opt.link.glibc_bridge;
     Backend::Executable exe(co);

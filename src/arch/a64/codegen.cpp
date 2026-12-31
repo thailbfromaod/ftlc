@@ -27,6 +27,7 @@ constexpr u32 FS0 = 29, FS1 = 30, FS2 = 31;
 constexpr i32 V = 32;
 constexpr u32 X18 = 18;
 i32 lse_global = -1;
+i32 tcb_global = -1;
 u64 tls_bound = ~u64{0};
 
 struct DataFix {
@@ -58,6 +59,9 @@ struct FuncCode {
     Vec<CallFix> calls;
     Vec<Pair<u32, u32>> code_words;
 };
+#ifdef FTL_CHECKED
+#include "arch/a64/verify.h"
+#endif
 
 bool is_fp(Ty t) { return t == Ty::F64 || t == Ty::F32; }
 bool in_v(Ty t) { return is_fp(t) || is_vec_ty(t); }
@@ -102,9 +106,11 @@ class FuncGen : public FuncAlloc<FuncGen> {
     friend class FuncAlloc<FuncGen>;
 
    public:
-    FuncGen(Function& f, const Module& m, FuncCode& out, bool optimized, bool keep_fp, bool long_branches, bool short_tests)
+    FuncGen(Function& f, const Module& m, FuncCode& out, bool optimized, bool keep_fp, bool long_branches, bool short_tests,
+            int ssp_level, Function* ssp_fail, u8 bp)
         : FuncAlloc(f, false), mod_(m), out_(out), a_(out.a), optimized_(optimized), long_(long_branches), tests_(short_tests),
-          bare_(optimized && !keep_fp) {}
+          bare_(optimized && !keep_fp), ssp_level_(ssp_level), ssp_fail_(ssp_fail), bp_(bp),
+          bti_((bp & BranchProtBti) != 0) {}
 
     bool out_of_range = false;
 
@@ -112,6 +118,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
         compact_ids(f_);
         prepare();
         opt_ = optimized_ && f_.blocks.size() > 1 && !lone_switch();
+        ssp_ = wants_canary();
         frame_facts();
         if (has_musttail(f_)) [[unlikely]] note_musttail(*musttail_of(f_));
         rf_ = &a64_register_file(!optimized_ || lr_temp_          ? LinkReg::Reserved
@@ -158,6 +165,21 @@ class FuncGen : public FuncAlloc<FuncGen> {
     i64 spill_off_ = 0, slot_ = 8;
     u64 upper_ = 0, lower_ = 0;
     u32 align_ = 16;
+    int ssp_level_ = 0;
+    Function* ssp_fail_ = nullptr;
+    u8 bp_ = 0;
+    bool ssp_ = false, pac_ret_ = false, bti_ = false;
+    i64 canary_off_ = 0;
+    Vec<usize> ssp_fails_;
+    Vec<u8> jt_targets_;
+#ifdef FTL_CHECKED
+    struct PendingJT {
+        u32 start = 0, end = 0;
+        Vec<i32> blocks;
+    };
+    Vec<PendingJT> jt_pending_;
+    bool has_inline_asm_ = false;
+#endif
     bool frame_ = false, record_ = true;
     bool may_tail_ = false;
     bool facts_ = false, has_call_ = false, needs_fp_ = false, stack_params_ = false, lr_temp_ = false;
@@ -394,6 +416,9 @@ class FuncGen : public FuncAlloc<FuncGen> {
             if (i->dead) continue;
             auto tls = [&](const Inst* g) { return tls_global(g) && (target_os_macos || tls_bound >> 24); };
             if (is_asm(i, AsmOp::ReturnAddr) || is_asm(i, AsmOp::FrameAddr)) needs_fp_ = true;
+#ifdef FTL_CHECKED
+            if (is_asm(i, AsmOp::Blob) || is_asm(i, AsmOp::A64Word)) has_inline_asm_ = true;
+#endif
             if (tls(i) || any_of(i->ops, tls)) lr_temp_ = true;
             if (i->op == Op::Alloca) align_ = max(align_, i->align()), alloca = true;
         }
@@ -408,7 +433,17 @@ class FuncGen : public FuncAlloc<FuncGen> {
     bool needs_record() const { return !bare_ && (needs_fp_ || lr_temp_ || stack_params_ || align_ > 16); }
     bool stack_params() { return frame_facts(), stack_params_; }
     bool frame_can_move() { return frame_facts(), has_call_ && wrappable(); }
-    bool wrappable() const { return opt_ && !stack_params_ && !needs_fp_ && !lr_temp_ && !f_.calls_setjmp; }
+    bool wants_canary() const {
+        if (!ssp_level_ || !ssp_fail_ || f_.name == "__ftl_ssp_init" || f_.name == "__stack_chk_fail"
+            || f_.name == "__ftl_auxval" || f_.name == "__ftl_glibc_bridge_start")
+            return false;
+        if (ssp_level_ == 3) return true;
+        for (const Inst* i : insts_of(f_))
+            if (!i->dead && i->op == Op::Alloca && (ssp_level_ == 2 || (i->imm >= 8 && i->align() <= 1)))
+                return true;
+        return false;
+    }
+    bool wrappable() const { return opt_ && !ssp_ && !stack_params_ && !needs_fp_ && !lr_temp_ && !f_.calls_setjmp; }
     bool reads_frame(const Inst* i) const {
         return any_of(i->ops, [&](const Inst* o) {
             return o->op == Op::Alloca || (o != i && reads_operands(skip_[o->id]) && reads_frame(o));
@@ -1694,20 +1729,47 @@ class FuncGen : public FuncAlloc<FuncGen> {
         out_area = (out_area + 15) & ~u64{15};
         u64 rec = record_ ? 16 : 0;
         u64 base = align_ > 16 ? out_area : out_area + rec + saved, off = 0;
-        for (Inst* i : insts_of(f_)) {
-            if (i->dead || i->op != Op::Alloca) continue;
-            u64 al = max<u64>(i->align(), 8);
-            off = (off + al - 1) & ~(al - 1);
-            alloca_off_[i->id] = i64(base + off);
-            off += max<u64>(u64(i->imm), 1);
+        if (ssp_) {
+            off = (off + slot_ - 1) & ~u64(slot_ - 1);
+            spill_off_ = i64(base + off);
+            off += u64(slot_ * n_spills_);
+            Vec<Inst*> small_a, large_a;
+            for (Inst* i : insts_of(f_)) {
+                if (i->dead || i->op != Op::Alloca) continue;
+                (i->imm > 8 ? large_a : small_a).push_back(i);
+            }
+            auto place = [&](const Vec<Inst*>& list) {
+                for (Inst* i : list) {
+                    u64 al = max<u64>(i->align(), 8);
+                    u64 pos = (base + off + al - 1) & ~(al - 1);
+                    alloca_off_[i->id] = i64(pos);
+                    off = pos - base + max<u64>(u64(i->imm), 1);
+                }
+            };
+            place(small_a);
+            place(large_a);
+            off = (off + 7) & ~u64{7};
+            canary_off_ = i64(base + off);
+            off += 8;
+        } else {
+            for (Inst* i : insts_of(f_)) {
+                if (i->dead || i->op != Op::Alloca) continue;
+                u64 al = max<u64>(i->align(), 8);
+                off = (off + al - 1) & ~(al - 1);
+                alloca_off_[i->id] = i64(base + off);
+                off += max<u64>(u64(i->imm), 1);
+            }
+            off = (off + slot_ - 1) & ~u64(slot_ - 1);
+            spill_off_ = i64(base + off);
+            off += u64(slot_ * n_spills_);
         }
-        off = (off + slot_ - 1) & ~u64(slot_ - 1);
-        spill_off_ = i64(base + off);
-        u64 locals = (off + u64(slot_ * n_spills_) + 15) & ~u64{15};
+        u64 locals = (off + 15) & ~u64{15};
         if (locals >= u64{1} << 31) fatal("stack frame of '{}' exceeds 2 GiB", codegen_fn);
         upper_ = rec + saved + (align_ > 16 ? 0 : locals);
         lower_ = out_area + (align_ > 16 ? locals + align_ : 0);
         frame_ = record_ || locals > 0 || saved > 0 || out_area > 0;
+        bool lr_saved = record_ || ((used_mask_ >> LR) & 1);
+        pac_ret_ = (bp_ & BranchProtPac) && ((bp_ & BranchProtPacLeaf) || lr_saved);
     }
     void sp_down(u64 n) {
         if (u64 pages = n >> 12; n > 4096) {
@@ -1742,6 +1804,15 @@ class FuncGen : public FuncAlloc<FuncGen> {
         return !lower_ && !saved_.empty() && upper_ <= (saved_[0].b != no_pair ? 504 : 255);
     }
     bool saves_near_sp() const { return lower_ + 16 * saved_.size() <= 504; }
+    void load_canary(u32 reg) {
+        if (glibc_bridge) {
+            mov_addr(a_, out_.data, reg, tcb_global, false, false);
+            a_.ins(ldst_uimm(3, 1, false, reg, reg, 40));
+        } else {
+            a_.ins(mrs_tpidr(reg));
+            a_.ins(ldst_uimm(3, 1, false, reg, reg, 40));
+        }
+    }
     void prologue() {
         if (!frame_) return;
         if (!record_) {
@@ -1749,32 +1820,54 @@ class FuncGen : public FuncAlloc<FuncGen> {
                 const SavedPair& p = saved_[0];
                 a_.ins(p.b != no_pair ? ldstp(false, p.fp, 3, p.a, p.b, SP, -i32(upper_))
                                       : ldst_pre(3, 0, p.fp, p.a, SP, -i32(upper_)));
-                return save_regs(false, SP, 0, 1);
-            }
-            if (saves_near_sp()) {
+                save_regs(false, SP, 0, 1);
+            } else if (saves_near_sp()) {
                 sp_down(lower_ + upper_);
-                return save_regs(false, SP, i32(lower_));
+                save_regs(false, SP, i32(lower_));
+            } else {
+                sp_down(upper_);
+                save_regs(false, SP, 0);
+                sp_down(lower_);
             }
-            sp_down(upper_);
-            save_regs(false, SP, 0);
-            return sp_down(lower_);
-        }
-        if (upper_ <= 504) {
-            a_.ins(ldstp(false, false, 3, FP, LR, SP, -i32(upper_)));
         } else {
-            sp_down(upper_ - 16);
-            a_.ins(ldstp(false, false, 3, FP, LR, SP, -16));
+            if (upper_ <= 504) {
+                a_.ins(ldstp(false, false, 3, FP, LR, SP, -i32(upper_)));
+            } else {
+                sp_down(upper_ - 16);
+                a_.ins(ldstp(false, false, 3, FP, LR, SP, -16));
+            }
+            a_.ins(mov_sp(FP, SP));
+            save_regs(false, FP, 16);
+            sp_down(lower_);
+            if (align_ > 16) {
+                a_.ins(mov_sp(S1, SP));
+                a_.ins(logic_imm(Logic::And, 1, S1, S1, u32(bitmask_imm(~(u64{align_} - 1), 1))));
+                a_.ins(mov_sp(SP, S1));
+            }
         }
-        a_.ins(mov_sp(FP, SP));
-        save_regs(false, FP, 16);
-        sp_down(lower_);
-        if (align_ > 16) {
-            a_.ins(mov_sp(S1, SP));
-            a_.ins(logic_imm(Logic::And, 1, S1, S1, u32(bitmask_imm(~(u64{align_} - 1), 1))));
-            a_.ins(mov_sp(SP, S1));
+        if (ssp_) {
+            load_canary(S1);
+            last_.at = SIZE_MAX;
+            mem_access(3, 0, false, S1, SP, canary_off_);
+            last_.at = SIZE_MAX;
         }
     }
-    void epilogue(bool ret_too = true) {
+    void epilogue(bool ret_too = true, bool leaving = true) {
+        if (leaving && ssp_) {
+            last_.at = SIZE_MAX;
+            mem_access(3, 1, false, S1, SP, canary_off_);
+            last_.at = SIZE_MAX;
+            load_canary(S2);
+            a_.ins(logic_reg(Logic::Eor, 1, S1, S1, S2));
+            if (long_) {
+                a_.ins(cbz(1, S1, 8));
+                out_.calls.push_back({u32(a_.pos()), ssp_fail_});
+                a_.ins(bl(0));
+            } else {
+                ssp_fails_.push_back(a_.pos());
+                a_.ins(cbnz(1, S1, 0));
+            }
+        }
         if (framed_ && !record_) {
             if (saves_move_sp()) {
                 const SavedPair& p = saved_[0];
@@ -1799,6 +1892,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
                 add_off(SP, SP, upper_ - 16);
             }
         }
+        if (leaving && pac_ret_) a_.ins(autiasp());
         if (ret_too) a_.ins(ret());
     }
 
@@ -2360,15 +2454,26 @@ class FuncGen : public FuncAlloc<FuncGen> {
         }
         code_.adr = a_.pos();
         a_.ins(adr(S1, pie_output ? 16 : 12));
-        a_.ins(ldst_reg(2, pie_output ? 2 : 1, false, S2, S1, idx, true, sf ? 3 : 2));
-        if (pie_output) a_.ins(add_reg(1, S2, S1, S2));
-        a_.ins(br(S2));
+        a_.ins(ldst_reg(2, pie_output ? 2 : 1, false, S0, S1, idx, true, sf ? 3 : 2));
+        if (pie_output) a_.ins(add_reg(1, S0, S1, S0));
+        a_.ins(br(S0));
         usize table = code_.table = code_.end = a_.pos();
         code_.fix_to = fixes_.size(), code_.data_to = out_.data.size();
+#ifdef FTL_CHECKED
+        PendingJT pjt{u32(table), 0, {}};
+#endif
         for (Block* x : jt.targets) {
-            fixes_.push_back({a_.pos(), fwd_[x->id]->id, u32(table), 32});
+            i32 tid = fwd_[x->id]->id;
+            fixes_.push_back({a_.pos(), tid, u32(table), 32});
             a_.ins(0);
+#ifdef FTL_CHECKED
+            if (!contains(pjt.blocks, tid)) pjt.blocks.push_back(tid);
+#endif
         }
+#ifdef FTL_CHECKED
+        pjt.end = u32(a_.pos());
+        jt_pending_.push_back(std::move(pjt));
+#endif
     }
     bool test_reaches(const Block* from, const Block* to) const {
         to = fwd_[to->id];
@@ -3007,7 +3112,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
         Inst* r = next_inst(i);
         bool host_int = target_os_macos && i->callee->undefined && i->ty == Ty::I32;
         if (tail_call(i)) {
-            epilogue(false);
+            epilogue(false, true);
             out_.calls.push_back({u32(a_.pos()), i->callee});
             a_.ins(b(0));
             tail_ret_ = r;
@@ -3196,7 +3301,16 @@ class FuncGen : public FuncAlloc<FuncGen> {
             case AsmOp::ClearCache: clear_cache(); break;
             case AsmOp::FrameAddr: a_.ins(mov_sp(X0, FP)); break;
             case AsmOp::ThreadPtr: target_os_macos ? thread_ptr(X0, S1) : a_.ins(mrs_tpidr(X0)); break;
-            case AsmOp::ReturnAddr: a_.ins(ldst_uimm(3, 1, false, X0, FP, 8)); break;
+            case AsmOp::ReturnAddr:
+                a_.ins(ldst_uimm(3, 1, false, X0, FP, 8));
+                if (pac_ret_) {
+                    a_.ins(mov_reg(1, S1, LR));
+                    a_.ins(mov_reg(1, LR, X0));
+                    a_.ins(xpaclri());
+                    a_.ins(mov_reg(1, X0, LR));
+                    a_.ins(mov_reg(1, LR, S1));
+                }
+                break;
             case AsmOp::AtomicNand: {
                 usize loop = a_.pos();
                 a_.ins(ldaxr(size, X0, 1));
@@ -3368,7 +3482,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
             case Op::Br:
                 if (!pre_loads_.empty()) load_promoted(pre_loads_[i->block->id]);
                 edge_moves(i->block, i->block->succs[0], true);
-                if (wrap_ && framed_ && restore_at_[i->block->id]) epilogue(false);
+                if (wrap_ && framed_ && restore_at_[i->block->id]) epilogue(false, false);
                 leave_flags(i->block);
                 return jump(i->block, i->block->succs[0]);
             case Op::CallHi: return;
@@ -4088,9 +4202,15 @@ class FuncGen : public FuncAlloc<FuncGen> {
     }
 
     void emit() {
+        if (pac_ret_) a_.ins(paciasp());
+        else if (bti_) a_.ins(bti_c());
         if (!wrap_) prologue();
         entry_moves();
         find_forwarders();
+        jt_targets_.assign(f_.blocks.size(), 0);
+        for (const Block* b : f_.blocks)
+            if (const Inst* t = b->terminator(); t && t->op == Op::Switch)
+                for (Block* x : jump_targets(f_, t).targets) jt_targets_[fwd_[x->id]->id] = 1;
         before_.assign(1, 0);
         for (const Block* b : f_.blocks) before_.push_back(before_.back() + b->insts.size() + 2);
         block_pos_.assign(f_.blocks.size(), 0);
@@ -4101,6 +4221,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
             if (forwards(b)) continue;
             lse_held_ = false;
             block_pos_[b->id] = block_start_ = a_.pos();
+            if (bti_ && jt_targets_[b->id]) a_.ins(bti_j());
             enter_flags(b);
             last_.at = SIZE_MAX;
             code_ = {}, copied_ = false;
@@ -4108,7 +4229,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
             if (wrap_) {
                 framed_ = framed_blocks_[b->id];
                 if (wrap_roots_[b->id]) prologue();
-                if (!framed_ && restore_at_[b->id]) framed_ = true, epilogue(false), framed_ = false;
+                if (!framed_ && restore_at_[b->id]) framed_ = true, epilogue(false, false), framed_ = false;
             }
             for_each_child(b, [&](usize v, i32 l) {
                 loc_[v] = l;
@@ -4139,6 +4260,17 @@ class FuncGen : public FuncAlloc<FuncGen> {
             });
         }
         for (const SlowAtomic& s : slow_) slow_atomic(s);
+        if (!ssp_fails_.empty()) {
+            usize fail_pos = a_.pos();
+            out_.calls.push_back({u32(fail_pos), ssp_fail_});
+            a_.ins(bl(0));
+            a_.ins(brk0());
+            for (usize at : ssp_fails_) {
+                i64 off = i64(fail_pos) - i64(at);
+                if (off >= -(i64{1} << 20) && off < (i64{1} << 20)) a_.set(at, cbnz(1, S1, off));
+                else out_of_range = true;
+            }
+        }
         for (const Fix& x : fixes_) {
             i64 off = i64(block_pos_[x.block]) - i64(x.at);
             if (x.bits == 32 && !pie_output) out_.code_words.push_back({u32(x.at), u32(block_pos_[x.block])});
@@ -4147,6 +4279,18 @@ class FuncGen : public FuncAlloc<FuncGen> {
             else if (off >= -(i64{2} << x.bits) && off < (i64{2} << x.bits)) a_.set(x.at, x.word | (u32(off >> 2) & ((1u << x.bits) - 1)) << 5);
             else out_of_range = true;
         }
+#ifdef FTL_CHECKED
+        if (!out_of_range) {
+            Vec<A64JumpTableInfo> jts;
+            jts.reserve(jt_pending_.size());
+            for (const PendingJT& pj : jt_pending_) {
+                A64JumpTableInfo info{pj.start, pj.end, {}};
+                for (i32 bid : pj.blocks) info.targets.push_back(u32(block_pos_[bid]));
+                jts.push_back(std::move(info));
+            }
+            verify_a64_function({codegen_fn, &a_.code, &out_.calls, &jts, ssp_fail_, ssp_, pac_ret_, bti_, has_inline_asm_});
+        }
+#endif
     }
 };
 
@@ -4363,16 +4507,19 @@ void emit_memset(A64Asm& a) {
     a.ins(ret());
 }
 
-bool emit_handwritten(Function* f, const Module& m, FuncCode& out) {
+bool emit_handwritten(Function* f, const Module& m, FuncCode& out, u8 bp) {
     if (!f->is_runtime || f->user_body) return false;
     A64Asm& a = out.a;
     const String& n = f->name;
+    const bool bti = (bp & BranchProtBti) != 0;
     if (n == "setjmp") {
+        if (bti) a.ins(bti_c());
         a.ins(ldst_uimm(3, 0, false, ZR, 0, 176));
         emit_setjmp_body(a);
         return true;
     }
     if (n == "sigsetjmp") {
+        if (bti) a.ins(bti_c());
         a.ins(sxtw(T0, 1));
         a.ins(ldst_uimm(3, 0, false, T0, 0, 176));
         usize at = a.pos();
@@ -4398,6 +4545,7 @@ bool emit_handwritten(Function* f, const Module& m, FuncCode& out) {
         return true;
     }
     if (n == "longjmp") {
+        if (bti) a.ins(bti_c());
         for (u32 k = 0; k < 10; k += 2) a.ins(ldstp(true, false, 2, 19 + k, 20 + k, 0, i32(8 * k)));
         a.ins(ldstp(true, false, 2, FP, LR, 0, 80));
         a.ins(ldst_uimm(3, 1, false, T0, 0, 96));
@@ -4433,13 +4581,15 @@ bool emit_handwritten(Function* f, const Module& m, FuncCode& out) {
         return true;
     }
     if (n == "__ftl_sig_tramp" && !target_os_macos) {
+        if (bti) a.ins(bti_c());
         a.ins(mov_reg(1, T0, X0));
         a.ins(adr(X0, 4 * 4));
         usize at = a.pos();
         a.ins(cbz(1, T0, 0));
-        a.ins(add_imm(1, X0, X0, 5 * 4));
+        a.ins(add_imm(1, X0, X0, (bti ? 6 : 5) * 4));
         a.set(at, cbz(1, T0, i64(a.pos()) - i64(at)));
         a.ins(ret());
+        if (bti) a.ins(bti_c());
         a.ins(ldstp(false, false, 3, FP, LR, SP, -16));
         a.ins(mov_sp(FP, SP));
         emit_call(out, find_function(m, "__ftl_sig_dispatch"));
@@ -4451,21 +4601,25 @@ bool emit_handwritten(Function* f, const Module& m, FuncCode& out) {
         return true;
     }
     if (f->params.size() == 3 && (n == "memcpy" || n == "memset" || n == "memmove")) {
+        if (bti) a.ins(bti_c());
         if (n == "memset") emit_memset(a);
         else emit_block_copy(a, n == "memmove");
         return true;
     }
     if (n == "__ftl_vdso_call") {
-        a.ins(br(2));
+        if (bti) a.ins(bti_c()), a.ins(mov_reg(1, S1, 2)), a.ins(br(S1));
+        else a.ins(br(2));
         return true;
     }
     if (n == "__ftl_fnptr_raw") {
+        if (bti) a.ins(bti_c());
         for (u32 w : {0xF140401Fu, 0x54000103u, 0xAA0003F0u, 0xAA0103E0u, 0xAA0203E1u, 0xAA0303E2u, 0xAA0403E3u,
                       0xAA0503E4u, 0xD61F0200u, 0xD2800000u, 0x2F00E400u, 0xD65F03C0u})
             a.ins(w);
         return true;
     }
     if (n == "__ftl_fnptr_raw_wide") {
+        if (bti) a.ins(bti_c());
         for (u32 w : {0xF140401Fu, 0x54000323u, 0xA9BF7BFDu, 0x910003FDu, 0xD10103FFu, 0xAA0003F0u, 0xA941ABA9u, 0xA9002BE9u,
                       0xA942ABA9u, 0xA9012BE9u, 0xA943ABA9u, 0xA9022BE9u, 0xF94027A9u, 0xF9001BE9u, 0xAA0103E0u, 0xAA0203E1u,
                       0xAA0303E2u, 0xAA0403E3u, 0xAA0503E4u, 0xAA0603E5u, 0xAA0703E6u, 0xF9400BA7u, 0xD63F0200u, 0x910003BFu,
@@ -4474,12 +4628,15 @@ bool emit_handwritten(Function* f, const Module& m, FuncCode& out) {
         return true;
     }
     if (n == "__ftl_glibc_bridge_call") {
-        a.ins(br(4));
+        if (bti) a.ins(bti_c()), a.ins(mov_reg(1, S1, 4)), a.ins(br(S1));
+        else a.ins(br(4));
         return true;
     }
     if (n == "__ftl_glibc_bridge_entry") {
+        if (bti) a.ins(bti_c());
         a.ins(0x10000040u);
         a.ins(ret());
+        if (bti) a.ins(bti_c());
         a.ins(ldstp(false, false, 3, FP, LR, SP, -16));
         a.ins(mov_sp(FP, SP));
         if (Function* g = find_function(m, "__ftl_glibc_bridge_thread_main")) emit_call(out, g);
@@ -4488,8 +4645,10 @@ bool emit_handwritten(Function* f, const Module& m, FuncCode& out) {
         return true;
     }
     if (n == "__ftl_glibc_bridge_main_entry") {
+        if (bti) a.ins(bti_c());
         a.ins(0x10000040u);
         a.ins(ret());
+        if (bti) a.ins(bti_c());
         a.ins(ldstp(false, false, 3, FP, LR, SP, -16));
         a.ins(mov_sp(FP, SP));
         if (m.main) emit_call(out, m.main);
@@ -4498,10 +4657,12 @@ bool emit_handwritten(Function* f, const Module& m, FuncCode& out) {
         return true;
     }
     if (n == "__ftl_glibc_bridge_start_main") {
+        if (bti) a.ins(bti_c());
         for (u32 w : {0xAA0303F0u, 0xAA1F03E3u, 0xAA1F03E4u, 0xAA1F03E5u, 0x910003E6u, 0xD61F0200u}) a.ins(w);
         return true;
     }
     if (!target_os_macos && (n == "__ftl_clone" || n == "__ftl_spawn_clone")) {
+        if (bti) a.ins(bti_c());
         a.ins(mov_reg(1, T0, 5));
         a.ins(mov_reg(1, T1, 3));
         a.ins(mov_reg(1, 3, 4));
@@ -4521,9 +4682,10 @@ bool emit_handwritten(Function* f, const Module& m, FuncCode& out) {
     return false;
 }
 
-void generate(Function* f, const Module& m, FuncCode& out, bool optimized, bool keep_fp) {
+void generate(Function* f, const Module& m, FuncCode& out, bool optimized, bool keep_fp,
+              int ssp_level, Function* ssp_fail, u8 bp) {
     codegen_fn = f->name.c_str();
-    if (emit_handwritten(f, m, out)) return;
+    if (emit_handwritten(f, m, out, bp)) return;
     if (f->naked_asm)
         for (const Inst* i : insts_of(*f))
             if (is_asm(i, AsmOp::NakedBlob)) {
@@ -4534,7 +4696,7 @@ void generate(Function* f, const Module& m, FuncCode& out, bool optimized, bool 
                 return;
             }
     for (int attempt = 0; attempt < 3; ++attempt) {
-        FuncGen g(*f, m, out, optimized, keep_fp, attempt == 2, attempt == 0);
+        FuncGen g(*f, m, out, optimized, keep_fp, attempt == 2, attempt == 0, ssp_level, ssp_fail, bp);
         g.run();
         if (!g.out_of_range) return;
         out.a.code.clear(), out.data.clear(), out.calls.clear(), out.code_words.clear();
@@ -4614,7 +4776,9 @@ void Executable::begin(IR::Module& m) {
     A64Asm& a = s_->entry.a;
     pie_output = target_os_macos || opts_.pie;
     Function* exit_fn = find_function(m, "__ftl_exit");
-    s_->tcb = add_tcb_global(m);
+    s_->tcb = tcb_global = add_tcb_global(m);
+    if (opts_.stack_protector) opts_.stack_chk_fail = find_function(m, "__stack_chk_fail");
+    if (opts_.branch_protection & BranchProtBti) a.ins(bti_jc());
     tls_bound = 64;
     for (const IR::Global& g : m.globals)
         if (g.tls) tls_bound += u64{g.size} + g.align;
@@ -4664,6 +4828,17 @@ void Executable::begin(IR::Module& m) {
         mov_addr(a, s_->entry.data, T0, lse_global, false, false);
         a.ins(ldst_uimm(2, 0, false, 5, T0, 0));
     }
+    if constexpr (!target_os_macos) {
+        if (opts_.stack_protector) {
+            if (Function* f = find_function(m, "__ftl_ssp_init")) {
+                emit_call(s_->entry, f);
+                a.ins(ldst_uimm(3, 1, false, X0, SP, 0));
+                a.ins(add_imm(1, 1, SP, 8));
+                a.ins(add_reg(1, 2, 1, X0, 0, 3));
+                a.ins(add_imm(1, 2, 2, 8));
+            }
+        }
+    }
     if (Function* f = find_function(m, "__ftl_glibc_bridge_start"); f && glibc_bridge) {
         a.ins(mov_reg(1, 2, 21));
         emit_call(s_->entry, f);
@@ -4679,7 +4854,8 @@ bool Executable::memo(IR::Function&, int) { return false; }
 void Executable::take(IR::Function& f) {
     auto* code = new FuncCode;
     f.code = code;
-    generate(&f, *m_, *code, opts_.optimize, target_os_macos || opts_.debug || opts_.frame_pointer);
+    generate(&f, *m_, *code, opts_.optimize, target_os_macos || opts_.debug || opts_.frame_pointer,
+             opts_.stack_protector, opts_.stack_chk_fail, opts_.branch_protection);
 }
 
 Executable::CodeFacts Executable::code_facts(const IR::Function& f) {
@@ -4710,6 +4886,10 @@ void Executable::write(const char* path) {
     link.debug = opts_.debug, link.input = opts_.input, link.cxx = opts_.cxx;
     link.symbols = opts_.symbols;
     link.pie = opts_.pie;
+    if constexpr (target_has_branch_protection) {
+        if (opts_.branch_protection & BranchProtBti) link.a64_features |= 1u;
+        if (opts_.branch_protection & BranchProtPac) link.a64_features |= 2u;
+    }
     Vec<u32> text = std::move(s_->entry.a.code);
     auto add = [&](usize base, const Vec<DataFix>& data, const Vec<CallFix>& calls, const IR::Function* f) {
         for (const DataFix& d : data) {
@@ -4741,9 +4921,12 @@ void Executable::write(const char* path) {
         for (auto [at, to] : fc.code_words)
             link.relocs.push_back({u32(base + at), RelocKind::Abs32Code, false, -1, i64(base + to)});
     }
+    const bool bti = (opts_.branch_protection & BranchProtBti) != 0;
     for (const auto& [address, f] : m.callbacks) {
         address->text_pos = i64(text.size() * 4);
+        if (bti) text.push_back(bti_c());
         for (u32 w : {0x10000040u, 0xD65F03C0u}) text.push_back(w);
+        if (bti) text.push_back(bti_c());
         link.relocs.push_back({u32(text.size() * 4), RelocKind::A64Call26, false, -1, 0, f});
         text.push_back(b(0));
     }
@@ -4752,6 +4935,7 @@ void Executable::write(const char* path) {
         u32 align = need.image_align(4096);
         if (need.relocates() || align > 4096) {
             FuncCode stub;
+            if (bti) stub.a.ins(bti_jc());
             emit_relocate(stub, need, align);
             link.entry = u32(text.size() * 4);
             stub.a.ins(b(-i64(text.size() * 4 + stub.a.pos())));

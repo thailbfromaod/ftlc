@@ -127,6 +127,12 @@ inline u32 cbnz(u32 sf, u32 rt, i64 off) {
 }
 inline u32 br(u32 rn) { return 0xD61F0000u | rn << 5; }
 inline u32 ret() { return 0xD65F03C0u; }
+inline u32 paciasp() { return 0xD503233Fu; }
+inline u32 autiasp() { return 0xD50323BFu; }
+inline u32 xpaclri() { return 0xD50320FFu; }
+inline u32 bti_c() { return 0xD503245Fu; }
+inline u32 bti_j() { return 0xD503249Fu; }
+inline u32 bti_jc() { return 0xD50324DFu; }
 inline u32 adr(u32 rd, i64 off) {
     auto o = u32(off);
     return 0x10000000u | (o & 3) << 29 | ((o >> 2) & 0x7FFFF) << 5 | rd;

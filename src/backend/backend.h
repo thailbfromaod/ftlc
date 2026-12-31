@@ -11,15 +11,16 @@ namespace Ftl::Backend {
 
 struct CodegenOptions {
     const char* input = nullptr;
+    u64 isa = 0;
+    IR::Function* stack_chk_fail = nullptr;
+    int stack_protector = 0;
     bool optimize = false;
     bool pie = false;
-    u64 isa = 0;
     bool debug = false;
     bool frame_pointer = false;
     bool cxx = true;
     bool symbols = false;
-    int stack_protector = 0;
-    IR::Function* stack_chk_fail = nullptr;
+    u8 branch_protection = 0;
 };
 
 struct ExecutableState;
@@ -148,6 +149,7 @@ struct LinkImage {
     bool symbols = false;
     bool cxx = true;
     bool pie = false;
+    u32 a64_features = 0;
     const char* input = nullptr;
     Vec<FuncDebug> funcs;
 #if defined(FTL_OS_WINDOWS)
